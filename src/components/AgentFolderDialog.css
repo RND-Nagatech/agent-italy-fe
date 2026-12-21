@@ -11,6 +11,7 @@
 .agent-folder-body { padding: 22px 24px; overflow-y: auto; min-height: 0; }
 .agent-folder-dropzone { display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 32px 16px; text-align: center; border: 1.5px dashed #b7c9e2; border-radius: 16px; background: #f5f8fd; color: #3b6da9; transition: background .15s, border-color .15s; }
 .agent-folder-dropzone > * { pointer-events: none; }
+.agent-folder-dropzone > .agent-folder-pick { pointer-events: auto; display: inline-flex; align-items: center; gap: 8px; margin: 3px 0; }
 .agent-folder-dropzone.is-dragging { border-color: #2463ff; background: #eaf1ff; }
 .agent-folder-dropzone strong { color: #253c5b; font-size: 17px; }
 .agent-folder-dropzone span { color: #60738b; font-size: 13px; line-height: 1.6; }

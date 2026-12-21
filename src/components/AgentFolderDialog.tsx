@@ -1,14 +1,14 @@
 import { useEffect, useRef, useState, type DragEvent } from 'react'
 import { ArrowRight, FileImage, FileText, FolderOpen, LoaderCircle, Upload, X } from 'lucide-react'
-import { AGENT_ATTACHMENT_ACCEPT, agentAttachmentMime, inspectAgentAttachments, planAgentAttachments, type AgentAttachmentLimits, type AgentAttachmentSource } from '../lib/agent-attachment-files'
-import { captureAgentDrop, readAgentDrop } from '../lib/agent-folder-drop'
+import { AGENT_ATTACHMENT_ACCEPT, AGENT_ATTACHMENT_MAX_TOTAL_BYTES, agentAttachmentMime, inspectAgentAttachments, planAgentAttachments, type AgentAttachmentLimits, type AgentAttachmentSource } from '../lib/agent-attachment-files'
+import { captureAgentDrop, readAgentDirectory, readAgentDrop, type AgentDirectoryHandle } from '../lib/agent-folder-drop'
 import './AgentFolderDialog.css'
 
 export function AgentFolderDialog({ pending, limits, disabled, onClose, onAttach }: {
   pending: Array<{ mime: string; size: number }>; limits: AgentAttachmentLimits; disabled: boolean
   onClose: () => void; onAttach: (files: File[], source: AgentAttachmentSource) => void
 }) {
-  const dialogRef = useRef<HTMLDialogElement>(null), fileRef = useRef<HTMLInputElement>(null), readState = useRef({ generation: 0 })
+  const dialogRef = useRef<HTMLDialogElement>(null), fileRef = useRef<HTMLInputElement>(null), folderRef = useRef<HTMLInputElement>(null), readState = useRef({ generation: 0 })
   const [files, setFiles] = useState<File[]>([]), [checked, setChecked] = useState(new Set<File>())
   const [source, setSource] = useState<AgentAttachmentSource>('folder')
   const [reading, setReading] = useState(false), [dragging, setDragging] = useState(false), [error, setError] = useState('')
@@ -28,6 +28,22 @@ export function AgentFolderDialog({ pending, limits, disabled, onClose, onAttach
   const stage = (next: File[], kind: AgentAttachmentSource) => {
     const result = inspectAgentAttachments(next, kind)
     setFiles(next); setSource(kind); setChecked(new Set(result.files)); setError(result.files.length ? '' : 'Tidak ada gambar atau PDF yang didukung dalam pilihan ini.')
+  }
+  const chooseFolder = async () => {
+    if (reading || disabled) return
+    const picker = (window as Window & { showDirectoryPicker?: (options: { mode: 'read'; id: string }) => Promise<AgentDirectoryHandle> }).showDirectoryPicker
+    if (!picker) { folderRef.current?.click(); return }
+    const current = ++readState.current.generation
+    setReading(true); setError('')
+    try {
+      const handle = await picker.call(window, { mode: 'read', id: 'agent-attachment-folder' })
+      const next = await readAgentDirectory(handle)
+      if (readState.current.generation === current) stage(next, 'folder')
+    } catch (cause) {
+      if (readState.current.generation === current && !(cause instanceof DOMException && cause.name === 'AbortError')) {
+        setError(cause instanceof Error ? cause.message : 'Folder belum dapat dipilih. Coba kembali atau seret folder ke sini.')
+      }
+    } finally { if (readState.current.generation === current) setReading(false) }
   }
   const drop = async (event: DragEvent<HTMLElement>) => {
     event.preventDefault(); event.stopPropagation(); setDragging(false)
@@ -49,11 +65,15 @@ export function AgentFolderDialog({ pending, limits, disabled, onClose, onAttach
     <header><div className="agent-folder-heading"><span className="agent-folder-heading-icon"><FolderOpen size={23} /></span><div><h2 id="agent-folder-title">Lampirkan isi folder</h2><p id="agent-folder-description">Periksa file pilihan sebelum ditambahkan ke chat.</p></div></div><button className="icon-button" type="button" onClick={onClose} aria-label="Tutup lampiran folder"><X size={20} /></button></header>
     <div className="agent-folder-body">
       <div className={`agent-folder-dropzone${dragging ? ' is-dragging' : ''}`} onDragOver={event => { event.preventDefault(); setDragging(true) }} onDragLeave={() => setDragging(false)}>
-        {reading ? <LoaderCircle size={30} className="spin" /> : <FolderOpen size={32} />}<strong>{reading ? 'Membaca isi folder…' : 'Seret folder ke sini'}</strong>
-        <span>Gambar dan PDF di dalam subfolder juga ikut terbaca.</span><small>Maks. {available} file lagi · Gambar total {limits.maxImageBytes / (1024 * 1024)} MB · File {limits.maxFileBytes / (1024 * 1024)} MB</small>
+        {reading ? <LoaderCircle size={30} className="spin" /> : <FolderOpen size={32} />}<strong>{reading ? 'Membaca isi folder…' : 'Pilih folder atau seret ke sini'}</strong>
+        <span>Gambar dan PDF di dalam subfolder juga ikut terbaca.</span>
+        <button className="button button-primary agent-folder-pick" type="button" disabled={reading || disabled} onClick={() => void chooseFolder()}><FolderOpen size={16} />Pilih folder</button>
+        <small>Hingga {available} file lagi · Gambar {limits.maxImageBytes / (1024 * 1024)} MB/file · PDF {limits.maxFileBytes / (1024 * 1024)} MB/file</small>
+        <small>Total maksimal {(limits.maxTotalBytes ?? AGENT_ATTACHMENT_MAX_TOTAL_BYTES) / (1024 * 1024)} MB · File diunggah dan diperiksa bertahap.</small>
       </div>
       <div className="agent-folder-file-option"><span>Atau pilih gambar/PDF satu per satu</span><button className="button button-secondary" type="button" disabled={reading || disabled} onClick={() => fileRef.current?.click()}><Upload size={15} />Pilih file</button></div>
       <input ref={fileRef} hidden type="file" multiple accept={AGENT_ATTACHMENT_ACCEPT} onChange={event => { const next = Array.from(event.currentTarget.files ?? []); if (next.length) stage(next, 'files'); event.currentTarget.value = '' }} />
+      <input ref={element => { folderRef.current = element; element?.setAttribute('webkitdirectory', '') }} hidden type="file" multiple onChange={event => { const next = Array.from(event.currentTarget.files ?? []); if (next.length) stage(next, 'folder'); event.currentTarget.value = '' }} />
       {inspected.files.length > 0 && <section className="agent-folder-selection" aria-label="File dari folder yang dipilih">
         <div className="agent-folder-selection-heading"><div><strong>{inspected.folderName ? `Folder ${inspected.folderName}` : 'File pilihan'}</strong><small>{inspected.files.length} gambar/PDF ditemukan</small></div><label><input type="checkbox" checked={selected.length === inspected.files.length} disabled={reading || disabled} onChange={event => setChecked(event.target.checked ? new Set(inspected.files) : new Set())} />Pilih semua</label></div>
         <ul>{inspected.files.map((file, index) => <li key={`${file.webkitRelativePath || file.name}:${index}`}><label><input type="checkbox" checked={checked.has(file)} disabled={reading || disabled} onChange={event => setChecked(current => { const next = new Set(current); if (event.target.checked) next.add(file); else next.delete(file); return next })} />

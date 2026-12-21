@@ -1,9 +1,20 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { captureAgentDrop, readAgentDrop, type AgentDropEntry } from '../src/lib/agent-folder-drop.ts'
+import { captureAgentDrop, readAgentDirectory, readAgentDrop, type AgentDirectoryHandle, type AgentDropEntry } from '../src/lib/agent-folder-drop.ts'
 import { inspectAgentAttachments, planAgentAttachments } from '../src/lib/agent-attachment-files.ts'
 
 const image = (name: string): AgentDropEntry => ({ name, isFile: true, isDirectory: false, file: resolve => resolve(new File(['fixture'], name, { type: 'image/jpeg', lastModified: 12345 })) })
+
+test('choosing a folder returns every supported file and subfolder path without dragging', async () => {
+  const leaf = (name: string) => ({ kind: 'file' as const, name, async getFile() { return new File(['image'], name, { type: 'image/jpeg', lastModified: 100 }) } })
+  const directory = (name: string, entries: Array<AgentDirectoryHandle | ReturnType<typeof leaf>>): AgentDirectoryHandle => ({ kind: 'directory', name, async *values() { yield* entries } })
+  const hidden: AgentDirectoryHandle = { kind: 'directory', name: '.hidden', async *values() { throw new Error('hidden directory read') } }
+  const files = await readAgentDirectory(directory('Folder A', [hidden, ...Array.from({ length: 12 }, (_, i) => leaf(`harga-${i}.jpg`)), directory('Subfolder', [leaf('batch-1.jpg'), leaf('batch-2.jpg')])]))
+  assert.equal(files.length, 14)
+  assert.equal(files[12].webkitRelativePath, 'Folder A/Subfolder/batch-1.jpg')
+  assert.equal(files[0].lastModified, 100)
+  await assert.rejects(readAgentDirectory(directory('large', [leaf('a.jpg'), leaf('b.jpg')]), 2), /Folder terlalu besar/)
+})
 function folder(name: string, batches: AgentDropEntry[][]): AgentDropEntry {
   return { name, isFile: false, isDirectory: true, createReader: () => {
     const pending = [...batches, []]

@@ -252,7 +252,7 @@ export type AgentStatus = {
   model: string
   sources: AgentSourceSummary[]
   readPolicy: string
-  attachmentLimits?: { maxFiles: number; maxFileMb: number; maxImageMb: number }
+  attachmentLimits?: { maxFiles: number; maxFileMb: number; maxImageMb: number; maxTotalMb?: number }
 }
 
 export type KnowledgeReference = { documentId: string; title: string; page: number; locationLabel?: string; chunkId: string; excerpt: string }

@@ -218,6 +218,20 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [clearSession])
 
   const request = useCallback(async <T,>(path: string, options: ApiOptions = {}): Promise<T> => {
+    const diagnosticRoute = path.includes('/agent/price-audit/reads')
+      ? 'price-read'
+      : path.includes('/agent/sessions/') && path.includes('/attachments/')
+        ? options.method === 'POST' ? 'attachment-upload' : 'attachment-preview'
+        : null
+    const logNetworkFailure = (error: unknown) => {
+      if (!diagnosticRoute) return
+      console.warn('[agent-file-diagnostic]', {
+        event: 'network_request_failed',
+        route: diagnosticRoute,
+        method: options.method ?? 'GET',
+        errorName: error instanceof Error ? error.name : 'UnknownError',
+      })
+    }
     if (!accessToken.current && !bootReady.current) await ensureBoot()
 
     const send = (token: string | null) => {
@@ -234,6 +248,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       response = await send(accessToken.current)
     } catch (error) {
       if (error instanceof DOMException && error.name === 'AbortError') throw error
+      logNetworkFailure(error)
       throw new ApiError(0, 'Tidak dapat terhubung ke server. Periksa koneksi lalu coba lagi.')
     }
 
@@ -244,12 +259,25 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           response = await send(accessToken.current)
         } catch (error) {
           if (error instanceof DOMException && error.name === 'AbortError') throw error
+          logNetworkFailure(error)
           throw new ApiError(0, 'Tidak dapat terhubung ke server. Periksa koneksi lalu coba lagi.')
         }
       }
     }
 
     if (options.responseType === 'blob' && response.ok) return await response.blob() as T
+    if (diagnosticRoute && response.status >= 400) {
+      console.warn('[agent-file-diagnostic]', {
+        event: 'api_request_failed',
+        route: diagnosticRoute,
+        method: options.method ?? 'GET',
+        statusCode: response.status,
+        requestId: response.headers.get('x-request-id') ?? undefined,
+        retryAfter: response.headers.get('retry-after') ?? undefined,
+        rateLimit: response.headers.get('x-ratelimit-limit') ?? undefined,
+        rateLimitRemaining: response.headers.get('x-ratelimit-remaining') ?? undefined,
+      })
+    }
     return parseResponse<T>(response)
   }, [ensureBoot, refreshSession])
 

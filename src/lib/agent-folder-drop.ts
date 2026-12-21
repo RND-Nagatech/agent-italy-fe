@@ -5,6 +5,32 @@ export type AgentDropEntry = {
 }
 export type AgentCapturedDrop = { entries: AgentDropEntry[]; files: File[]; source: 'files' | 'folder' }
 
+export type AgentDirectoryHandle = {
+  kind: 'directory'; name: string
+  values(): AsyncIterable<AgentDirectoryHandle | { kind: 'file'; name: string; getFile(): Promise<File> }>
+}
+
+/** Enumerate a picked folder without requesting write access or uploading files. */
+export async function readAgentDirectory(handle: AgentDirectoryHandle, maxEntries = 2000): Promise<File[]> {
+  const files: File[] = []
+  let visited = 0
+  const visit = async (entry: AgentDirectoryHandle | { kind: 'file'; name: string; getFile(): Promise<File> }, parent: string) => {
+    if (++visited > maxEntries) throw new Error('Folder terlalu besar untuk dibaca sekaligus. Pilih subfolder yang berisi file acuan.')
+    if (entry.name.startsWith('.') || entry.name === '__MACOSX') return
+    const path = parent ? `${parent}/${entry.name}` : entry.name
+    if (entry.kind === 'directory') {
+      for await (const child of entry.values()) await visit(child, path)
+    } else {
+      const file = await entry.getFile()
+      const local = new File([file], file.name, { type: file.type, lastModified: file.lastModified })
+      Object.defineProperty(local, 'webkitRelativePath', { value: path })
+      files.push(local)
+    }
+  }
+  await visit(handle, '')
+  return files
+}
+
 /** Capture entries during the drop event; its data store cannot be read later. */
 export function captureAgentDrop(data: Pick<DataTransfer, 'items' | 'files'>): AgentCapturedDrop {
   const entries: AgentDropEntry[] = [], files: File[] = []

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { AGENT_ATTACHMENT_MAX_FILES } from '../lib/agent-attachment-files'
 import { CalendarDays, FileCheck2, LoaderCircle, Plus, Trash2, Upload, X } from 'lucide-react'
 import { useAuth } from '../auth/useAuth'
 import { CardHeading } from './CardHeading'
@@ -43,7 +44,7 @@ export function PriceAuditForm({ sessionId, initialScope, onClose, onSubmit }: {
   const upload = async (window: WindowDraft, list: FileList | null) => {
     const files = Array.from(list ?? [])
     if (!files.length || uploading) return
-    if (window.files.length + files.length > 8) { setError('Maksimal 8 file per acuan.'); return }
+    if (new Set(windows.flatMap(item => item.files.map(file => file.id))).size + files.length > AGENT_ATTACHMENT_MAX_FILES) { setError(`Maksimal ${AGENT_ATTACHMENT_MAX_FILES} file per pemeriksaan.`); return }
     if (files.some(file => file.size > (file.type.startsWith('image/') ? 10 : 20) * 1024 * 1024)) { setError('Maksimal 10 MB per gambar atau 20 MB per PDF.'); return }
     setError('')
     try {
@@ -71,7 +72,7 @@ export function PriceAuditForm({ sessionId, initialScope, onClose, onSubmit }: {
     if (windows.some(w => !w.files.length) || !files.length) { setError('Masukkan file harga pada setiap acuan.'); return }
     if (files.some(file => !/^\d{4}-\d{2}-\d{2}$/.test(file.date))) { setError('Tanggal header file belum terbaca. Coba baca kembali file tersebut.'); return }
     const days = dailyPriceWindows(files)
-    if (days.length > 8 || days.some(day => day.attachmentIds.length > 8)) { setError('Maksimal 8 tanggal dan 8 file per tanggal pemeriksaan.'); return }
+    if (days.length > AGENT_ATTACHMENT_MAX_FILES || files.length > AGENT_ATTACHMENT_MAX_FILES) { setError(`Maksimal ${AGENT_ATTACHMENT_MAX_FILES} file per pemeriksaan.`); return }
     const kadarOverrides: PriceAuditSelection['kadarOverrides'] = []
     for (const file of files) file.rows.forEach((row, rowIndex) => {
       const raw = overrides[`${file.id}:${rowIndex}`]
@@ -88,7 +89,7 @@ export function PriceAuditForm({ sessionId, initialScope, onClose, onSubmit }: {
       {windows.map((w, index) => <section className="price-audit-window" key={w.id} aria-label={`Acuan ${index + 1}`}>
         <div className="price-audit-window-heading"><strong><CalendarDays size={17} /> Acuan {index + 1}</strong>{windows.length > 1 && <button type="button" className="icon-button" disabled={Boolean(uploading)} onClick={() => setWindows(current => current.filter(item => item.id !== w.id))} aria-label={`Hapus acuan ${index + 1}`}><Trash2 size={16} /></button>}</div>
         <div className="price-audit-fields"><div>Tanggal dari file<strong className="price-audit-date">{[...new Set(w.files.map(file => file.date).filter(Boolean))].join(', ') || 'Menunggu file'}</strong></div></div>
-        <label className={`price-audit-upload${uploading ? ' is-disabled' : ''}`}><Upload size={17} /><span>Masukkan file harga penjualan / buyback</span><input type="file" multiple accept=".png,.jpg,.jpeg,.webp,.gif,.pdf" disabled={Boolean(uploading) || w.files.length >= 8} onChange={e => { void upload(w, e.target.files); e.target.value = '' }} /></label>
+        <label className={`price-audit-upload${uploading ? ' is-disabled' : ''}`}><Upload size={17} /><span>Masukkan file harga penjualan / buyback</span><input type="file" multiple accept=".png,.jpg,.jpeg,.webp,.gif,.pdf" disabled={Boolean(uploading) || w.files.length >= AGENT_ATTACHMENT_MAX_FILES} onChange={e => { void upload(w, e.target.files); e.target.value = '' }} /></label>
         <div className="price-audit-files">{w.files.map(file => <div className="price-audit-file" key={file.id}>
           <div className="price-audit-file-heading"><span><strong>{file.filename}</strong><small>{file.date || 'Tanggal belum terbaca'} · {(file.sections?.length ? file.sections : [file]).map(section => `${section.batch ? `Batch ${section.batch}` : 'Batch belum terbaca'}${section.effectiveFrom ? ` mulai ${section.effectiveFrom} WIB` : ' (jam tidak tercantum)'}`).join('; ')} · {[...new Set(file.rows.map(row => row.kind === 'sales' ? 'Penjualan' : 'Buyback'))].join(', ')} · {file.rows.length} tarif · {file.complete ? 'Pembacaan lengkap' : 'Perlu diperiksa'}</small></span><button type="button" className="icon-button" disabled={Boolean(uploading)} aria-label={`Hapus ${file.filename}`} onClick={() => void removeFile(w.id, file)}><X size={15} /></button></div>
 
@@ -100,7 +101,7 @@ export function PriceAuditForm({ sessionId, initialScope, onClose, onSubmit }: {
           </tr>)}</tbody></table></div></details>
         </div>)}</div>
       </section>)}
-      <button type="button" className="button button-secondary" disabled={Boolean(uploading) || windows.length >= 8} onClick={() => { const last = windows[windows.length - 1]; setWindows(current => [...current, { id: crypto.randomUUID(), date: last.date, fromTime: last.toTime === '24:00' ? '09:00' : last.toTime, toTime: '24:00', files: [] }]) }}><Plus size={16} /> Tambah acuan</button>
+      <button type="button" className="button button-secondary" disabled={Boolean(uploading) || windows.length >= AGENT_ATTACHMENT_MAX_FILES} onClick={() => { const last = windows[windows.length - 1]; setWindows(current => [...current, { id: crypto.randomUUID(), date: last.date, fromTime: last.toTime === '24:00' ? '09:00' : last.toTime, toTime: '24:00', files: [] }]) }}><Plus size={16} /> Tambah acuan</button>
       {hasJewelrySales && <p className="price-audit-note">Penjualan marketplace diperiksa per barang berdasarkan kadar. Harga per gram transaksi dibandingkan langsung dengan harga jual pada file; ongkos dan biaya marketplace dipisahkan dari harga emas. Kadar yang belum tersedia dicari melalui barcode barang. Jika file mencantumkan jam berlaku, jam transaksi menentukan batch. File tanpa jam memakai kadar dan harga; jika beberapa batch sesuai atau acuan belum lengkap, hasil ditandai untuk diperhatikan. Faktur, marketplace, kadar, harga, selisih, batch dan keterangannya ditampilkan di tabel serta Excel.</p>}
       {hasBullionSales && <p className="price-audit-note">Marketplace logam mulia memakai grup LM/LMM. Nama barang menentukan kategori pada file, termasuk Gift, Micro Gold dan produk khusus lain. Berat memilih baris tarif. Satuan per gram atau per piece pada file tetap terlihat; acuan per piece dikonversi berdasarkan berat untuk pemeriksaan harga_gram. Jam file penjualan menentukan batch. Otorisasi dan pengembalian kelebihan pembayaran ikut ditampilkan.</p>}
       {hasJewelryBuyback && <p className="price-audit-note">Buyback: jika ada jam berlaku, batch ditentukan dari jam transaksi, lalu harga diperiksa sesuai batch tersebut. Contoh Batch 1 pukul 07:00 dan Batch 2 pukul 12:00: Batch 1 berlaku 07:00–11:59:59, tepat 12:00 masuk Batch 2. File tanpa jam memakai pencocokan harga; jika beberapa batch memenuhi, semuanya ditampilkan sebagai belum pasti. Kode intern dicari melalui barcode barang. CUCI memakai seluruh range selain Ancuran luar toko; RUSAK memakai tarif ancuran/rusak. Transaksi batal tidak ditampilkan; barang yang tidak ditemukan tetap ditampilkan untuk diperhatikan.</p>}

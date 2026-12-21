@@ -4,9 +4,10 @@ import { DeleteChatDialog } from './components/DeleteChatDialog'
 import { createRequestId } from './lib/request-id'
 import { isBankingQuery, type BankScopeResolved, type BankScopeResult, type BankSelection } from './lib/banking'
 import { bankingFollowUpPrompt } from './lib/agent-banking-follow-up'
-import { AGENT_ATTACHMENT_ACCEPT, agentAttachmentMime, planAgentAttachments, type AgentAttachmentSource } from './lib/agent-attachment-files'
-import { isPriceAuditQuery, shouldCheckPriceAttachments, resolveChatPriceScope, readPriceAttachment, type PriceAuditSelection, type PriceAuditScope } from './lib/price-audit'
+import { AGENT_ATTACHMENT_ACCEPT, AGENT_ATTACHMENT_MAX_FILES, AGENT_ATTACHMENT_MAX_TOTAL_BYTES, agentAttachmentMime, planAgentAttachments, type AgentAttachmentSource } from './lib/agent-attachment-files'
+import { isPriceAuditQuery, shouldCheckPriceAttachments, readPriceBatch, type PriceReadBatch, type PriceAuditSelection, type PriceAuditScope } from './lib/price-audit'
 import { PriceAuditForm } from './components/PriceAuditForm'
+import { PriceReadBatchProgress } from './components/PriceReadBatchProgress'
 import { AgentFolderDialog } from './components/AgentFolderDialog'
 import { resolveAgentReportScope } from './lib/agent-report-scope'
 import { AgentTemplateDialog } from './components/AgentTemplateDialog'
@@ -1645,9 +1646,49 @@ type AgentChatAttachmentView = AgentChatAttachment & {
   localPreviewUrl?: string
   isUploading?: boolean
 }
+
+const attachmentPreviewBlobs = new Map<string, Blob>()
+const attachmentPreviewRequests = new Map<string, Promise<Blob>>()
+let attachmentPreviewCacheBytes = 0
+const attachmentPreviewCacheLimitBytes = 24 * 1024 * 1024
+const attachmentPreviewCacheEntryLimitBytes = 4 * 1024 * 1024
+
+function loadCachedAttachmentPreview(path: string, load: () => Promise<Blob>): Promise<Blob> {
+  const cached = attachmentPreviewBlobs.get(path)
+  if (cached) {
+    attachmentPreviewBlobs.delete(path)
+    attachmentPreviewBlobs.set(path, cached)
+    return Promise.resolve(cached)
+  }
+
+  const pending = attachmentPreviewRequests.get(path)
+  if (pending) return pending
+
+  const request = load().then(blob => {
+    attachmentPreviewRequests.delete(path)
+    if (blob.size <= attachmentPreviewCacheEntryLimitBytes) {
+      attachmentPreviewBlobs.set(path, blob)
+      attachmentPreviewCacheBytes += blob.size
+      while (attachmentPreviewCacheBytes > attachmentPreviewCacheLimitBytes) {
+        const oldest = attachmentPreviewBlobs.keys().next().value
+        if (!oldest) break
+        const evicted = attachmentPreviewBlobs.get(oldest)
+        attachmentPreviewBlobs.delete(oldest)
+        attachmentPreviewCacheBytes -= evicted?.size ?? 0
+      }
+    }
+    return blob
+  }, error => {
+    attachmentPreviewRequests.delete(path)
+    throw error
+  })
+  attachmentPreviewRequests.set(path, request)
+  return request
+}
+
 type SubmittedPriceMessage = {
   sessionId: string; messageId: string; content: string; attachments: AgentChatAttachmentView[]
-  stage: 'reading' | 'awaiting-scope' | 'error'; scope?: PriceAuditScope; error?: string
+  stage: 'reading' | 'awaiting-scope' | 'error' | 'paused'; scope?: PriceAuditScope; error?: string; batch?: PriceReadBatch
 }
 
 function AgentChatAttachmentItem({
@@ -1662,17 +1703,36 @@ function AgentChatAttachmentItem({
   disabled?: boolean
 }) {
   const { request } = useAuth()
+  const attachmentItemRef = useRef<HTMLDivElement>(null)
   const [previewUrl, setPreviewUrl] = useState<string | null>(null)
   const [previewFailed, setPreviewFailed] = useState(false)
+  const [shouldLoadPreview, setShouldLoadPreview] = useState(() => Boolean(attachment.localPreviewUrl || attachment.isUploading))
   const isImage = attachment.mime.startsWith('image/')
   const attachmentPath = `/agent/sessions/${sessionId}/attachments/${attachment.id}`
   const visiblePreviewUrl = attachment.localPreviewUrl ?? previewUrl
 
   useEffect(() => {
     if (attachment.localPreviewUrl || attachment.isUploading) return
+    const element = attachmentItemRef.current
+    if (!element || !('IntersectionObserver' in window)) {
+      setShouldLoadPreview(true)
+      return
+    }
+
+    const observer = new IntersectionObserver(entries => {
+      if (!entries.some(entry => entry.isIntersecting)) return
+      setShouldLoadPreview(true)
+      observer.disconnect()
+    }, { rootMargin: '240px 0px' })
+    observer.observe(element)
+    return () => observer.disconnect()
+  }, [attachment.isUploading, attachment.localPreviewUrl])
+
+  useEffect(() => {
+    if (!shouldLoadPreview || attachment.localPreviewUrl || attachment.isUploading) return
     let active = true
     let objectUrl: string | null = null
-    request<Blob>(attachmentPath, { responseType: 'blob' })
+    loadCachedAttachmentPreview(attachmentPath, () => request<Blob>(attachmentPath, { responseType: 'blob' }))
       .then(blob => {
         objectUrl = URL.createObjectURL(blob)
         if (active) setPreviewUrl(objectUrl)
@@ -1683,12 +1743,20 @@ function AgentChatAttachmentItem({
       active = false
       if (objectUrl) URL.revokeObjectURL(objectUrl)
     }
-  }, [attachment.isUploading, attachment.localPreviewUrl, attachmentPath, request])
+  }, [attachment.isUploading, attachment.localPreviewUrl, attachmentPath, request, shouldLoadPreview])
 
-  return <div className={`agent-attachment-item${isImage ? ' is-image' : ' is-pdf'}`}>
-    {isImage ? <a className="agent-attachment-image-link" href={visiblePreviewUrl ?? undefined} target="_blank" rel="noreferrer" aria-label={`Lihat gambar ${attachment.filename}`}>
-      {visiblePreviewUrl ? <img src={visiblePreviewUrl} alt={attachment.filename} decoding="async" /> : <span className="agent-attachment-placeholder"><ImageIcon size={17} /></span>}
-    </a> : <a className="agent-attachment-file-link" href={previewUrl ?? undefined} target="_blank" rel="noreferrer" aria-label={`Buka PDF ${attachment.filename}`}>
+  return <div ref={attachmentItemRef} className={`agent-attachment-item${isImage ? ' is-image' : ' is-pdf'}`}>
+    {isImage ? <a className="agent-attachment-image-link" href={visiblePreviewUrl ?? undefined} target="_blank" rel="noreferrer" aria-label={`Lihat gambar ${attachment.filename}`} onClick={event => {
+      if (visiblePreviewUrl) return
+      event.preventDefault()
+      setShouldLoadPreview(true)
+    }}>
+      {visiblePreviewUrl ? <img src={visiblePreviewUrl} alt={attachment.filename} decoding="async" loading="lazy" /> : <span className="agent-attachment-placeholder">{previewFailed ? 'Preview gagal dimuat' : <ImageIcon size={17} />}</span>}
+    </a> : <a className="agent-attachment-file-link" href={previewUrl ?? undefined} target="_blank" rel="noreferrer" aria-label={`Buka PDF ${attachment.filename}`} onClick={event => {
+      if (previewUrl) return
+      event.preventDefault()
+      setShouldLoadPreview(true)
+    }}>
       <span className="agent-attachment-file-icon"><FileText size={17} /></span>
       <span className="agent-attachment-file-copy"><strong>{attachment.filename}</strong><small>{previewFailed ? 'Pratinjau tidak tersedia' : `PDF · ${formatBytes(attachment.size)}`}</small></span>
     </a>}
@@ -1799,6 +1867,8 @@ export function AgentPage() {
   const [priceAuditScope, setPriceAuditScope] = useState<PriceAuditScope | undefined>(undefined)
   const [lastFailedPriceAudit, setLastFailedPriceAudit] = useState<PriceAuditSelection | undefined>(undefined)
   const [submittedPriceMessage, setSubmittedPriceMessage] = useState<SubmittedPriceMessage | null>(null)
+  const priceReadAbortRef = useRef<AbortController | null>(null)
+  useEffect(() => () => { priceReadAbortRef.current?.abort() }, [activeSessionId])
   const chatEndRef = useRef<HTMLDivElement>(null)
   const transcriptRef = useRef<HTMLDivElement>(null)
   const followTranscriptRef = useRef(true)
@@ -1819,6 +1889,18 @@ export function AgentPage() {
     transcript.scrollTo({ top: transcript.scrollHeight, behavior })
   }, [])
 
+  const restorePriceRead = useCallback(async (detail: AgentChatSession) => {
+    const pending = detail.pendingAttachments ?? []
+    if (!pending.length) return
+    const batch = await request<PriceReadBatch | null>(`/agent/sessions/${detail.id}/price-read-batches/latest`).catch(() => null)
+    if (!batch || !batch.items.length || !batch.items.every(file => pending.some(item => item.id === file.id))) return
+    const sent: SubmittedPriceMessage = { sessionId: detail.id, messageId: `local-price-${batch.id}`, content: batch.prompt, attachments: batch.items, batch, stage: 'paused' }
+    setSubmittedPriceMessage(sent)
+    setMessages(current => [...current.filter(message => message.id !== sent.messageId), { id: sent.messageId, role: 'user', content: sent.content, attachments: sent.attachments }])
+    const ids = new Set(batch.items.map(file => file.id))
+    setPendingAttachments(current => current.filter(file => !ids.has(file.id)))
+  }, [request])
+
   const initializeSessions = useCallback(async () => {
     if (!user?.id) return
     setSessionsLoading(true)
@@ -1837,6 +1919,7 @@ export function AgentPage() {
         setPendingAttachments(detail.pendingAttachments ?? [])
         setAttachmentError(null)
         saveActiveAgentSession(user.id, detail.id)
+        await restorePriceRead(detail)
       } else {
         const created = await request<AgentChatSessionSummary>('/agent/sessions', { method: 'POST' })
         setSessions([created])
@@ -1852,7 +1935,7 @@ export function AgentPage() {
     } finally {
       setSessionsLoading(false)
     }
-  }, [request, user?.id])
+  }, [request, user?.id, restorePriceRead])
 
   const loadStatus = useCallback(() => {
     const controller = new AbortController()
@@ -1947,6 +2030,7 @@ export function AgentPage() {
       setAttachmentError(null)
       setSendError(null)
       saveActiveAgentSession(user.id, detail.id)
+      await restorePriceRead(detail)
     } catch (error) {
       setPendingMessageFocusId(null)
       setSessionError(error instanceof Error ? error.message : 'Room percakapan tidak dapat dibuka.')
@@ -1960,9 +2044,10 @@ export function AgentPage() {
     const sessionId = activeSessionId
     if (!selected.length || !sessionId || attachmentBusy || busy || bankingScopeBusy || sessionActionBusy) return
     const selection = planAgentAttachments(selected, source, pendingAttachments, {
-      maxFiles: status?.attachmentLimits?.maxFiles ?? 8,
+      maxFiles: status?.attachmentLimits?.maxFiles ?? AGENT_ATTACHMENT_MAX_FILES,
       maxFileBytes: (status?.attachmentLimits?.maxFileMb ?? 20) * 1024 * 1024,
       maxImageBytes: (status?.attachmentLimits?.maxImageMb ?? 10) * 1024 * 1024,
+      maxTotalBytes: status?.attachmentLimits?.maxTotalMb ? status.attachmentLimits.maxTotalMb * 1024 * 1024 : AGENT_ATTACHMENT_MAX_TOTAL_BYTES,
     })
     if (selection.error) { setAttachmentError(selection.error); return }
     const { files, folderName, skipped } = selection
@@ -2149,27 +2234,32 @@ export function AgentPage() {
       setLastFailedPrompt(null)
       setLastFailedRequestId(null)
       setChatProgress({ requestId: '', stage: 'preparing', message: 'Membaca file acuan harga', detail: 'Memeriksa tanggal, batch, jam mulai berlaku, jenis acuan, kode barang, dan harga pada dokumen.', updatedAt: new Date().toISOString() })
+      let latestBatch = sent.batch
+      const readController = new AbortController()
+      priceReadAbortRef.current?.abort()
+      priceReadAbortRef.current = readController
       try {
-        const resolved = await resolveChatPriceScope(outgoingAttachments.map(a => a.id),
-          async attachmentIds => {
-            if (attachmentIds.length === 1) {
-              const file = outgoingAttachments.find(a => a.id === attachmentIds[0])!
-              const read = await readPriceAttachment(sessionId, file.id, request, state => setChatProgress({ requestId: '', stage: 'reading', message: state.message, detail: `${file.filename} · ${Math.floor(state.elapsedMs / 1000)} detik · Lampiran tersimpan di pesan ini.`, updatedAt: new Date().toISOString() }))
-              if (!read.handled) return { handled: false }
-            }
-            return request<PriceAuditScope>('/agent/price-audit/scope', { method: 'POST', body: JSON.stringify({ prompt: content, sessionId, attachmentIds }) })
-          },
-          (done, total) => setChatProgress({ requestId: '', stage: 'preparing', message: `Membaca file acuan harga (${done}/${total})`, detail: 'Tanggal mengikuti header dokumen; file yang selesai dibaca disimpan untuk pemeriksaan ini.', updatedAt: new Date().toISOString() }))
+        const batch = await readPriceBatch({ sessionId, prompt: content, attachmentIds: outgoingAttachments.map(file => file.id), ...(sent.batch ? { batchId: sent.batch.id, retryFailed: sent.batch.failed > 0 } : {}) }, request,
+          current => {
+            latestBatch = current
+            setSubmittedPriceMessage({ ...sent, batch: current, stage: 'reading', error: undefined })
+            setChatProgress({ requestId: '', stage: 'reading', message: `${current.completed} dari ${current.total} file selesai dibaca`, detail: `${current.failed} gagal · ${current.reading} diproses · ${current.queued} menunggu. Progres tersimpan di server.`, updatedAt: new Date().toISOString() })
+          }, readController.signal)
+        if (batch.failed) throw new Error(`${batch.failed} dari ${batch.total} file belum berhasil dibaca. File lainnya sudah diproses. Coba ulang file yang gagal untuk melengkapi acuan.`)
+        const recognized = batch.items.filter(file => file.handled)
+        if (recognized.length && recognized.length !== batch.total) throw new Error('Pisahkan file acuan harga dari lampiran lain. Hasil pembacaan yang berhasil tetap tersimpan.')
+        const resolved = recognized.length ? await request<PriceAuditScope>('/agent/price-audit/scope', { method: 'POST', body: JSON.stringify({ prompt: content, sessionId, attachmentIds: outgoingAttachments.map(file => file.id) }), signal: readController.signal }) : { handled: false }
         if (resolved.handled) {
           if (resolved.selection) priceAudit = resolved.selection
-          else { setSubmittedPriceMessage({ ...sent, stage: 'awaiting-scope', scope: resolved }); setPriceAuditScope(resolved); setPriceAuditPrompt(content); return }
+          else { setSubmittedPriceMessage({ ...sent, batch: latestBatch, stage: 'awaiting-scope', scope: resolved }); setPriceAuditScope(resolved); setPriceAuditPrompt(content); return }
         } else if (isPriceAuditQuery(content)) {
           throw new Error('Lampiran belum dikenali sebagai tabel harga perhiasan. Periksa gambar yang dikirim.')
         } else {
           setSubmittedPriceMessage(null)
         }
       } catch (error) {
-        setSubmittedPriceMessage({ ...sent, stage: 'error', error: error instanceof Error ? error.message : 'File harga belum dapat dibaca. Coba lagi menggunakan lampiran di pesan ini.' }); return
+        if (readController.signal.aborted) return
+        setSubmittedPriceMessage({ ...sent, batch: latestBatch, stage: 'error', error: error instanceof Error ? error.message : 'File harga belum dapat dibaca. Coba lagi menggunakan lampiran di pesan ini.' }); return
       } finally { setBankingScopeBusy(false); setChatProgress(null) }
     }
     if (!retrying && !priceAudit && !outgoingAttachments.length && isPriceAuditQuery(content)) {
@@ -2180,7 +2270,7 @@ export function AgentPage() {
       return
     }
     const attachmentsToSend = retrying ? [] : priceAudit ? outgoingAttachments.filter(a => priceAudit.windows.some(w => w.attachmentIds.includes(a.id))) : outgoingAttachments
-    if (!priceAudit && attachmentsToSend.length > 3) { setSendError('Maksimal 3 lampiran untuk analisis umum atau mutasi. Hingga 8 file didukung untuk pemeriksaan harga perhiasan.'); return }
+    if (!priceAudit && attachmentsToSend.length > 3) { setSendError(`Maksimal 3 lampiran untuk analisis umum atau mutasi. Hingga ${status?.attachmentLimits?.maxFiles ?? AGENT_ATTACHMENT_MAX_FILES} file didukung untuk pemeriksaan harga.`); return }
     let banking = selectedBanking ?? (retrying ? lastFailedBanking : undefined)
     const bankingFollowUp = !priceAudit && !retrying && !skipScopeClarification ? bankingFollowUpPrompt(content, messages, status.sources) : null
     const bankingPrompt = bankingFollowUp ?? content
@@ -2336,7 +2426,7 @@ export function AgentPage() {
       {priceAuditPrompt && activeSessionId && <PriceAuditForm key={activeSessionId} sessionId={activeSessionId} initialScope={priceAuditScope} onClose={() => { if (submittedPriceMessage?.sessionId !== activeSessionId || submittedPriceMessage.content !== priceAuditPrompt) setDraft(priceAuditPrompt); setPriceAuditPrompt(null); setPriceAuditScope(undefined) }} onSubmit={selection => { const prompt = priceAuditPrompt; const sent = submittedPriceMessage?.sessionId === activeSessionId && submittedPriceMessage.content === prompt ? submittedPriceMessage : undefined; setPriceAuditPrompt(null); setPriceAuditScope(undefined); void sendMessage(prompt, false, undefined, true, undefined, Boolean(sent), selection, sent) }} />}
       {pendingSessionDelete && <DeleteChatDialog title={pendingSessionDelete.title} busy={sessionActionBusy} error={sessionDeleteError} onClose={() => { if (!sessionActionBusy) setPendingSessionDelete(null) }} allowForgetMemory={user?.role === 'admin' || user?.role === 'pusat'} onConfirm={forget => void deleteChatSession(forget)} />}
       {selectedTemplateGroup && <AgentTemplateDialog group={selectedTemplateGroup} disabled={!canChat || busy || attachmentBusy || sessionActionBusy || Boolean(pendingAttachments.length)} onClose={() => setTemplateGroupTitle(null)} onSelect={prompt => { setTemplateGroupTitle(null); setContextOpen(false); void sendMessage(prompt) }} />}
-      {folderDialogOpen && <AgentFolderDialog pending={pendingAttachments} limits={{ maxFiles: status?.attachmentLimits?.maxFiles ?? 8, maxFileBytes: (status?.attachmentLimits?.maxFileMb ?? 20) * 1024 * 1024, maxImageBytes: (status?.attachmentLimits?.maxImageMb ?? 10) * 1024 * 1024 }} disabled={!canChat || busy || bankingScopeBusy || attachmentBusy || sessionActionBusy} onClose={() => setFolderDialogOpen(false)} onAttach={(files, source) => { setFolderDialogOpen(false); void uploadAgentAttachments(files, source) }} />}
+      {folderDialogOpen && <AgentFolderDialog pending={pendingAttachments} limits={{ maxFiles: status?.attachmentLimits?.maxFiles ?? AGENT_ATTACHMENT_MAX_FILES, maxFileBytes: (status?.attachmentLimits?.maxFileMb ?? 20) * 1024 * 1024, maxImageBytes: (status?.attachmentLimits?.maxImageMb ?? 10) * 1024 * 1024, maxTotalBytes: status?.attachmentLimits?.maxTotalMb ? status.attachmentLimits.maxTotalMb * 1024 * 1024 : AGENT_ATTACHMENT_MAX_TOTAL_BYTES }} disabled={!canChat || busy || bankingScopeBusy || attachmentBusy || sessionActionBusy} onClose={() => setFolderDialogOpen(false)} onAttach={(files, source) => { setFolderDialogOpen(false); void uploadAgentAttachments(files, source) }} />}
       <div className={`agent-workspace${contextOpen ? ' is-context-open' : ''}`}>
         <section className="agent-chat-panel panel" aria-label="Percakapan Agent AI">
           <header className="agent-chat-header">
@@ -2371,7 +2461,8 @@ export function AgentPage() {
                   {Boolean(message.attachments?.length) && <div className="agent-message-attachments">{message.attachments?.map(attachment => <AgentChatAttachmentItem key={attachment.id} attachment={attachment} sessionId={activeSessionId ?? ''} />)}</div>}
                   <p>{message.content}</p>
                   {submittedPriceMessage?.sessionId === activeSessionId && submittedPriceMessage.messageId === message.id && <>
-                    {submittedPriceMessage.stage === 'error' && <div className="agent-send-error agent-price-read-error" role="alert"><span>{submittedPriceMessage.error}</span><button type="button" className="text-link" disabled={busy} onClick={() => void sendMessage(submittedPriceMessage.content, false, undefined, false, undefined, true, undefined, submittedPriceMessage)}>Coba lagi</button></div>}
+                    {submittedPriceMessage.batch && <PriceReadBatchProgress batch={submittedPriceMessage.batch} />}
+                    {(submittedPriceMessage.stage === 'error' || submittedPriceMessage.stage === 'paused') && <div className="agent-send-error agent-price-read-error" role={submittedPriceMessage.stage === 'error' ? 'alert' : 'status'}><span>{submittedPriceMessage.error ?? 'Pembacaan folder tersimpan. Lanjutkan untuk melihat progres terbaru dan menyelesaikan pemeriksaan.'}</span><button type="button" className="text-link" disabled={busy} onClick={() => void sendMessage(submittedPriceMessage.content, false, undefined, false, undefined, true, undefined, submittedPriceMessage)}>{submittedPriceMessage.batch?.failed ? 'Coba ulang file yang gagal' : 'Lanjutkan pemeriksaan'}</button></div>}
                     {submittedPriceMessage.stage === 'awaiting-scope' && !priceAuditPrompt && <button type="button" className="button button-secondary" disabled={busy} onClick={() => { setPriceAuditScope(submittedPriceMessage.scope); setPriceAuditPrompt(submittedPriceMessage.content) }}>Lengkapi acuan pemeriksaan</button>}
                   </>}
                 </>}{Boolean(message.usedSources?.length) && <div className="agent-message-sources"><Database size={12} /><span>{message.usedSources?.map((source) => `${source.alias} (${source.branchId})`).join(' · ')}</span></div>}</div>
@@ -2403,7 +2494,7 @@ export function AgentPage() {
               <button className="agent-attach-button" type="button" aria-label="Lampirkan gambar atau PDF" title="Lampirkan gambar atau PDF" disabled={!canChat || busy || bankingScopeBusy || attachmentBusy || sessionActionBusy} onClick={() => attachmentInputRef.current?.click()}><Paperclip size={16} /></button>
               <button className="agent-attach-button agent-folder-button" type="button" aria-label="Lampirkan folder" title="Lampirkan folder" disabled={!canChat || busy || bankingScopeBusy || attachmentBusy || sessionActionBusy} onClick={() => setFolderDialogOpen(true)}><FolderOpen size={18} /></button>
               <button className="agent-send-button" type="submit" aria-label="Kirim pertanyaan" disabled={!canChat || busy || bankingScopeBusy || attachmentBusy || sessionActionBusy || (!draft.trim() && !pendingAttachments.length)}>{busy || bankingScopeBusy ? <LoaderCircle size={17} className="spin" /> : <Send size={16} />}</button>
-              <p>Enter untuk mengirim · Shift + Enter baris baru · Pilih file atau folder · Maks. {status?.attachmentLimits?.maxFiles ?? 8} gambar/PDF</p>
+              <p>Enter untuk mengirim · Shift + Enter baris baru · Pilih file atau folder · Hingga {status?.attachmentLimits?.maxFiles ?? AGENT_ATTACHMENT_MAX_FILES} file acuan harga, diproses bertahap</p>
             </form>
           </div>
         </section>

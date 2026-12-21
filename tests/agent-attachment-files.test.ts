@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { agentAttachmentMime, planAgentAttachments } from '../src/lib/agent-attachment-files.ts'
+import { AGENT_ATTACHMENT_MAX_FILES, AGENT_ATTACHMENT_MAX_TOTAL_BYTES, agentAttachmentMime, planAgentAttachments } from '../src/lib/agent-attachment-files.ts'
 
 const mb = 1024 * 1024
 const limits = { maxFiles: 8, maxFileBytes: 20 * mb, maxImageBytes: 10 * mb }
@@ -44,10 +44,23 @@ test('folder limits include existing pending attachments and never truncate a se
   assert.deepEqual(planAgentAttachments(Array.from({ length: 9 }, (_, i) => file(`A/${i}.pdf`)), 'folder', [], limits).files, [])
 })
 
-test('image size limits count files with an empty browser MIME and already pending images', () => {
+test('image limits apply per file; batch total includes all pending images and PDFs', () => {
   const result = planAgentAttachments([file('A/acuan.JPEG', 6 * mb)], 'folder', [{ mime: 'image/png', size: 5 * mb }], limits)
-  assert.match(result.error!, /Total ukuran gambar maksimal 10 MB/); assert.deepEqual(result.files, [])
+  assert.equal(result.error, null)
+  assert.match(planAgentAttachments([file('A/large.JPG', 11 * mb)], 'folder', [], limits).error!, /Setiap gambar maksimal 10 MB/)
+  assert.match(planAgentAttachments([file('A/acuan.PDF', 6 * mb)], 'folder', [{ mime: 'image/png', size: 5 * mb }], { ...limits, maxTotalBytes: 10 * mb }).error!, /Total lampiran maksimal 10 MB/)
   assert.equal(planAgentAttachments([file('A/acuan.PDF', 15 * mb)], 'folder', [], limits).error, null)
+})
+
+test('a 14-file folder larger than 10 MB is accepted whole under the expanded batch limits', () => {
+  const batchLimits = { ...limits, maxFiles: AGENT_ATTACHMENT_MAX_FILES, maxTotalBytes: AGENT_ATTACHMENT_MAX_TOTAL_BYTES }
+  const input = Array.from({ length: 14 }, (_, i) => file(`Harga/acuan-${i}.jpg`, 2 * mb))
+  const result = planAgentAttachments(input, 'folder', [], batchLimits)
+  assert.equal(result.error, null)
+  assert.equal(result.files.length, 14)
+  assert.equal(result.files.reduce((sum, file) => sum + file.size, 0), 28 * mb)
+  assert.match(planAgentAttachments(Array.from({ length: 101 }, (_, i) => file(`Harga/${i}.pdf`)), 'folder', [], batchLimits).error!, /Maksimal 100/)
+  assert.match(planAgentAttachments(Array.from({ length: 26 }, (_, i) => file(`Harga/${i}.jpg`, 10 * mb)), 'folder', [], batchLimits).error!, /Total lampiran maksimal 250 MB/)
 })
 
 test('one oversized or empty supported file prevents all files in the folder from uploading', () => {
