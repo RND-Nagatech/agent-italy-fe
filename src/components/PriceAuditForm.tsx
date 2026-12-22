@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { prepareAgentAttachments } from '../lib/prepare-agent-attachments'
 import { AGENT_ATTACHMENT_MAX_FILES } from '../lib/agent-attachment-files'
 import { CalendarDays, FileCheck2, LoaderCircle, Plus, Trash2, Upload, X } from 'lucide-react'
 import { useAuth } from '../auth/useAuth'
@@ -42,12 +43,16 @@ export function PriceAuditForm({ sessionId, initialScope, onClose, onSubmit }: {
     setFailedFile(null)
   }
   const upload = async (window: WindowDraft, list: FileList | null) => {
-    const files = Array.from(list ?? [])
+    let files = Array.from(list ?? [])
     if (!files.length || uploading) return
     if (new Set(windows.flatMap(item => item.files.map(file => file.id))).size + files.length > AGENT_ATTACHMENT_MAX_FILES) { setError(`Maksimal ${AGENT_ATTACHMENT_MAX_FILES} file per pemeriksaan.`); return }
-    if (files.some(file => file.size > (file.type.startsWith('image/') ? 10 : 20) * 1024 * 1024)) { setError('Maksimal 10 MB per gambar atau 20 MB per PDF.'); return }
     setError('')
+    setUploading('Menyiapkan dan mengompres lampiran…')
     try {
+      const budget = await request<{ count: number; totalBytes: number }>(`/agent/sessions/${sessionId}/attachment-budget`)
+      const pending = Array.from({ length: budget.count }, (_, index) => ({ mime: 'application/octet-stream', size: index ? 0 : budget.totalBytes }))
+      const prepared = await prepareAgentAttachments(files, 'files', pending, { maxFiles: AGENT_ATTACHMENT_MAX_FILES, maxFileBytes: 10 * 1024 * 1024, maxImageBytes: 10 * 1024 * 1024, maxTotalBytes: 10 * 1024 * 1024 }, setUploading)
+      files = prepared.files
       for (const file of files) {
         setUploading(`Membaca ${file.name}…`)
         const body = new FormData(); body.append('file', file)

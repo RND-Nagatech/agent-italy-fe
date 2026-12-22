@@ -4,7 +4,8 @@ import { DeleteChatDialog } from './components/DeleteChatDialog'
 import { createRequestId } from './lib/request-id'
 import { isBankingQuery, type BankScopeResolved, type BankScopeResult, type BankSelection } from './lib/banking'
 import { bankingFollowUpPrompt } from './lib/agent-banking-follow-up'
-import { AGENT_ATTACHMENT_ACCEPT, AGENT_ATTACHMENT_MAX_FILES, AGENT_ATTACHMENT_MAX_TOTAL_BYTES, agentAttachmentMime, planAgentAttachments, type AgentAttachmentSource } from './lib/agent-attachment-files'
+import { AGENT_ATTACHMENT_ACCEPT, AGENT_ATTACHMENT_MAX_FILES, agentAttachmentMime, type AgentAttachmentSource } from './lib/agent-attachment-files'
+import { prepareAgentAttachments } from './lib/prepare-agent-attachments'
 import { isPriceAuditQuery, shouldCheckPriceAttachments, readPriceBatch, type PriceReadBatch, type PriceAuditSelection, type PriceAuditScope } from './lib/price-audit'
 import { PriceAuditForm } from './components/PriceAuditForm'
 import { PriceReadBatchProgress } from './components/PriceReadBatchProgress'
@@ -2043,14 +2044,25 @@ export function AgentPage() {
     const selected = fileList ? Array.from(fileList) : []
     const sessionId = activeSessionId
     if (!selected.length || !sessionId || attachmentBusy || busy || bankingScopeBusy || sessionActionBusy) return
-    const selection = planAgentAttachments(selected, source, pendingAttachments, {
-      maxFiles: status?.attachmentLimits?.maxFiles ?? AGENT_ATTACHMENT_MAX_FILES,
-      maxFileBytes: (status?.attachmentLimits?.maxFileMb ?? 20) * 1024 * 1024,
-      maxImageBytes: (status?.attachmentLimits?.maxImageMb ?? 10) * 1024 * 1024,
-      maxTotalBytes: status?.attachmentLimits?.maxTotalMb ? status.attachmentLimits.maxTotalMb * 1024 * 1024 : AGENT_ATTACHMENT_MAX_TOTAL_BYTES,
-    })
-    if (selection.error) { setAttachmentError(selection.error); return }
+    setAttachmentBusy(true)
+    setAttachmentError(null)
+    setAttachmentProgress('Menyiapkan dan memeriksa ukuran lampiran…')
+    let selection: Awaited<ReturnType<typeof prepareAgentAttachments>>
+    try {
+      const budget = await request<{ count: number; totalBytes: number }>(`/agent/sessions/${sessionId}/attachment-budget`)
+      const preparedPending = Array.from({ length: budget.count }, (_, index) => ({ mime: 'application/octet-stream', size: index ? 0 : budget.totalBytes }))
+      selection = await prepareAgentAttachments(selected, source, preparedPending, {
+        maxFiles: status?.attachmentLimits?.maxFiles ?? AGENT_ATTACHMENT_MAX_FILES,
+        maxFileBytes: (status?.attachmentLimits?.maxFileMb ?? 20) * 1024 * 1024,
+        maxImageBytes: (status?.attachmentLimits?.maxImageMb ?? 10) * 1024 * 1024,
+        maxTotalBytes: Math.min(status?.attachmentLimits?.maxTotalMb ?? 10, 10) * 1024 * 1024,
+      }, setAttachmentProgress)
+    } catch (error) {
+      setAttachmentError(error instanceof Error ? error.message : 'Lampiran belum dapat disiapkan.')
+      setAttachmentBusy(false); setAttachmentProgress(''); return
+    }
     const { files, folderName, skipped } = selection
+    const compressionNotice = selection.compressedCount ? ` ${selection.compressedCount} gambar dikompres: ${(selection.originalBytes / (1024 * 1024)).toLocaleString('id-ID', { maximumFractionDigits: 1 })} MB menjadi ${(files.reduce((sum, file) => sum + file.size, 0) / (1024 * 1024)).toLocaleString('id-ID', { maximumFractionDigits: 1 })} MB. File asli tetap tersimpan.` : ''
     const skippedNotice = skipped.length ? ` ${skipped.length} file lain dilewati: ${skipped.slice(0, 3).join(', ')}${skipped.length > 3 ? ', …' : ''}.` : ''
 
     const stagedFiles = files.map((file, index) => {
@@ -2088,7 +2100,7 @@ export function AgentPage() {
           ? { ...attachment, ...(staged.attachment.localPreviewUrl ? { localPreviewUrl: staged.attachment.localPreviewUrl } : {}), isUploading: false }
           : item))
       }
-      if (folderName) setAttachmentNotice(`${files.length} file dari folder ${folderName} siap dikirim.${skippedNotice}`)
+      setAttachmentNotice(folderName ? `${files.length} file dari folder ${folderName} siap dikirim.${compressionNotice}${skippedNotice}` : compressionNotice || `${files.length} file siap dikirim.`)
     } catch (error) {
       const unsuccessful = stagedFiles.filter(item => !uploadedIds.has(item.attachment.id))
       const unsuccessfulIds = new Set(unsuccessful.map(item => item.attachment.id))
@@ -2426,7 +2438,7 @@ export function AgentPage() {
       {priceAuditPrompt && activeSessionId && <PriceAuditForm key={activeSessionId} sessionId={activeSessionId} initialScope={priceAuditScope} onClose={() => { if (submittedPriceMessage?.sessionId !== activeSessionId || submittedPriceMessage.content !== priceAuditPrompt) setDraft(priceAuditPrompt); setPriceAuditPrompt(null); setPriceAuditScope(undefined) }} onSubmit={selection => { const prompt = priceAuditPrompt; const sent = submittedPriceMessage?.sessionId === activeSessionId && submittedPriceMessage.content === prompt ? submittedPriceMessage : undefined; setPriceAuditPrompt(null); setPriceAuditScope(undefined); void sendMessage(prompt, false, undefined, true, undefined, Boolean(sent), selection, sent) }} />}
       {pendingSessionDelete && <DeleteChatDialog title={pendingSessionDelete.title} busy={sessionActionBusy} error={sessionDeleteError} onClose={() => { if (!sessionActionBusy) setPendingSessionDelete(null) }} allowForgetMemory={user?.role === 'admin' || user?.role === 'pusat'} onConfirm={forget => void deleteChatSession(forget)} />}
       {selectedTemplateGroup && <AgentTemplateDialog group={selectedTemplateGroup} disabled={!canChat || busy || attachmentBusy || sessionActionBusy || Boolean(pendingAttachments.length)} onClose={() => setTemplateGroupTitle(null)} onSelect={prompt => { setTemplateGroupTitle(null); setContextOpen(false); void sendMessage(prompt) }} />}
-      {folderDialogOpen && <AgentFolderDialog pending={pendingAttachments} limits={{ maxFiles: status?.attachmentLimits?.maxFiles ?? AGENT_ATTACHMENT_MAX_FILES, maxFileBytes: (status?.attachmentLimits?.maxFileMb ?? 20) * 1024 * 1024, maxImageBytes: (status?.attachmentLimits?.maxImageMb ?? 10) * 1024 * 1024, maxTotalBytes: status?.attachmentLimits?.maxTotalMb ? status.attachmentLimits.maxTotalMb * 1024 * 1024 : AGENT_ATTACHMENT_MAX_TOTAL_BYTES }} disabled={!canChat || busy || bankingScopeBusy || attachmentBusy || sessionActionBusy} onClose={() => setFolderDialogOpen(false)} onAttach={(files, source) => { setFolderDialogOpen(false); void uploadAgentAttachments(files, source) }} />}
+      {folderDialogOpen && <AgentFolderDialog pending={pendingAttachments} limits={{ maxFiles: status?.attachmentLimits?.maxFiles ?? AGENT_ATTACHMENT_MAX_FILES, maxFileBytes: (status?.attachmentLimits?.maxFileMb ?? 20) * 1024 * 1024, maxImageBytes: (status?.attachmentLimits?.maxImageMb ?? 10) * 1024 * 1024, maxTotalBytes: Math.min(status?.attachmentLimits?.maxTotalMb ?? 10, 10) * 1024 * 1024 }} disabled={!canChat || busy || bankingScopeBusy || attachmentBusy || sessionActionBusy} onClose={() => setFolderDialogOpen(false)} onAttach={(files, source) => { setFolderDialogOpen(false); void uploadAgentAttachments(files, source) }} />}
       <div className={`agent-workspace${contextOpen ? ' is-context-open' : ''}`}>
         <section className="agent-chat-panel panel" aria-label="Percakapan Agent AI">
           <header className="agent-chat-header">

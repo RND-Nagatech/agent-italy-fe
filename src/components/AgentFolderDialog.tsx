@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type DragEvent } from 'react'
 import { ArrowRight, FileImage, FileText, FolderOpen, LoaderCircle, Upload, X } from 'lucide-react'
-import { AGENT_ATTACHMENT_ACCEPT, AGENT_ATTACHMENT_MAX_TOTAL_BYTES, agentAttachmentMime, inspectAgentAttachments, planAgentAttachments, type AgentAttachmentLimits, type AgentAttachmentSource } from '../lib/agent-attachment-files'
+import { AGENT_ATTACHMENT_ACCEPT, agentAttachmentMime, inspectAgentAttachments, planAgentAttachments, type AgentAttachmentLimits, type AgentAttachmentSource } from '../lib/agent-attachment-files'
 import { captureAgentDrop, readAgentDirectory, readAgentDrop, type AgentDirectoryHandle } from '../lib/agent-folder-drop'
 import './AgentFolderDialog.css'
 
@@ -22,7 +22,7 @@ export function AgentFolderDialog({ pending, limits, disabled, onClose, onAttach
   }, [])
   const inspected = inspectAgentAttachments(files, source)
   const selected = inspected.files.filter(file => checked.has(file))
-  const plan = planAgentAttachments(selected, source, pending, limits)
+  const plan = planAgentAttachments(selected, source, pending, limits, true)
   const available = Math.max(0, limits.maxFiles - pending.length)
   const validation = selected.length ? plan.error : null
   const stage = (next: File[], kind: AgentAttachmentSource) => {
@@ -68,8 +68,8 @@ export function AgentFolderDialog({ pending, limits, disabled, onClose, onAttach
         {reading ? <LoaderCircle size={30} className="spin" /> : <FolderOpen size={32} />}<strong>{reading ? 'Membaca isi folder…' : 'Pilih folder atau seret ke sini'}</strong>
         <span>Gambar dan PDF di dalam subfolder juga ikut terbaca.</span>
         <button className="button button-primary agent-folder-pick" type="button" disabled={reading || disabled} onClick={() => void chooseFolder()}><FolderOpen size={16} />Pilih folder</button>
-        <small>Hingga {available} file lagi · Gambar {limits.maxImageBytes / (1024 * 1024)} MB/file · PDF {limits.maxFileBytes / (1024 * 1024)} MB/file</small>
-        <small>Total maksimal {(limits.maxTotalBytes ?? AGENT_ATTACHMENT_MAX_TOTAL_BYTES) / (1024 * 1024)} MB · File diunggah dan diperiksa bertahap.</small>
+        <small>Hingga {available} file lagi · Total seluruh lampiran maksimal 10 MB setelah kompresi</small>
+        <small>Gambar dikompres otomatis bila diperlukan. File asli di komputer tetap tersimpan.</small>
       </div>
       <div className="agent-folder-file-option"><span>Atau pilih gambar/PDF satu per satu</span><button className="button button-secondary" type="button" disabled={reading || disabled} onClick={() => fileRef.current?.click()}><Upload size={15} />Pilih file</button></div>
       <input ref={fileRef} hidden type="file" multiple accept={AGENT_ATTACHMENT_ACCEPT} onChange={event => { const next = Array.from(event.currentTarget.files ?? []); if (next.length) stage(next, 'files'); event.currentTarget.value = '' }} />
@@ -80,6 +80,7 @@ export function AgentFolderDialog({ pending, limits, disabled, onClose, onAttach
           <span className="agent-folder-file-icon">{agentAttachmentMime(file)?.startsWith('image/') ? <FileImage size={19} /> : <FileText size={19} />}</span><span className="agent-folder-file-copy"><strong>{file.name}</strong><small>{file.webkitRelativePath || 'Gambar/PDF pilihan'}</small></span><span className="agent-folder-file-size">{size(file.size)}</span></label></li>)}</ul>
       </section>}
       {inspected.skipped.length > 0 && <p className="agent-folder-note">{inspected.skipped.length} file tidak didukung dilewati: {inspected.skipped.slice(0, 3).join(', ')}{inspected.skipped.length > 3 ? ', …' : ''}.</p>}
+      {selected.length > 0 && !validation && total + pending.reduce((sum, file) => sum + file.size, 0) > 10 * 1024 * 1024 && <p className="agent-folder-note" role="status">Ukuran asli {size(total)}. Gambar akan dikompres otomatis sebelum upload agar total lampiran maksimal 10 MB.</p>}
       {(error || validation) && <p className="agent-folder-error" role="alert">{error || validation}</p>}
     </div>
     <footer><span>{selected.length ? `${selected.length} file dipilih · ${size(total)}` : 'Belum ada file dipilih'}<small>Periksa pilihan, lalu tambahkan ke chat.</small></span><div><button type="button" className="button button-secondary" onClick={onClose}>Batal</button><button type="button" className="button button-primary" disabled={disabled || reading || !selected.length || Boolean(error || validation)} onClick={() => onAttach(plan.files, source)}>{reading ? <LoaderCircle size={16} className="spin" /> : <ArrowRight size={16} />}Tambahkan ke chat{selected.length ? ` (${selected.length})` : ''}</button></div></footer>
